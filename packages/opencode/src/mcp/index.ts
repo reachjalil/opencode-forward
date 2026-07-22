@@ -36,6 +36,41 @@ import { McpEvent } from "@opencode-ai/schema/mcp-event"
 import { McpBrowser } from "./browser"
 
 const DEFAULT_TIMEOUT = 30_000
+const ERROR_DETAIL_MAX_LENGTH = 600
+const DEFAULT_RECONNECT_COOLDOWN = 30_000
+
+function reconnectCooldownMs(): number {
+  const configured = Number(process.env["OPENCODE_MCP_RECONNECT_COOLDOWN_MS"] ?? "")
+  return Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_RECONNECT_COOLDOWN
+}
+
+/**
+ * Flatten an error and its cause chain into one bounded string. A remote
+ * connect failure from fetch/undici surfaces as a bare "fetch failed" while
+ * the actionable detail (ECONNREFUSED, TLS cert errors, timeouts) lives on
+ * `error.cause`; dropping it makes remote MCP failures undiagnosable.
+ */
+export function describeError(error: unknown): string {
+  const parts: string[] = []
+  let current: unknown = error
+  for (let depth = 0; depth < 5 && current !== undefined && current !== null; depth++) {
+    if (!(current instanceof Error)) {
+      parts.push(String(current))
+      break
+    }
+    const details: string[] = []
+    const withCode = current as Error & { code?: unknown; errno?: unknown; syscall?: unknown }
+    if (typeof withCode.code === "string" && withCode.code) details.push(withCode.code)
+    if (typeof withCode.errno === "number") details.push(`errno ${withCode.errno}`)
+    if (typeof withCode.syscall === "string" && withCode.syscall) details.push(`syscall ${withCode.syscall}`)
+    const message = current.message || current.name || "unknown error"
+    parts.push(details.length ? `${message} (${details.join(", ")})` : message)
+    current = current.cause
+  }
+  const deduped = parts.filter((part, index) => index === 0 || part !== parts[index - 1])
+  const joined = deduped.join("; caused by: ") || "unknown error"
+  return joined.length > ERROR_DETAIL_MAX_LENGTH ? `${joined.slice(0, ERROR_DETAIL_MAX_LENGTH)}…` : joined
+}
 const CLIENT_OPTIONS = {
   capabilities: {
     // https://github.com/anomalyco/opencode/issues/11948
@@ -145,6 +180,8 @@ interface State {
   clients: Record<string, MCPClient>
   defs: Record<string, MCPToolDef[]>
   instructions: Record<string, string>
+  /** Lazy-reconnect bookkeeping for servers in the `failed` state. */
+  reconnects: Record<string, { lastAttemptAt: number; inflight: boolean }>
 }
 
 export interface ServerInstructions {
@@ -322,7 +359,7 @@ const layer = Layer.effect(
               }
             }
 
-            lastStatus = { status: "failed" as const, error: lastError.message }
+            lastStatus = { status: "failed" as const, error: describeError(lastError) }
             return Effect.void
           }),
         )
@@ -363,8 +400,7 @@ const layer = Layer.effect(
           status: { status: "connected" },
         })),
         Effect.catch((error): Effect.Effect<{ client: MCPClient | undefined; status: Status }> => {
-          const msg = error instanceof Error ? error.message : String(error)
-          return Effect.succeed({ client: undefined, status: { status: "failed", error: msg } })
+          return Effect.succeed({ client: undefined, status: { status: "failed", error: describeError(error) } })
         }),
       )
     })
@@ -382,7 +418,14 @@ const layer = Layer.effect(
 
         if (!mcpClient) {
           if (status.status !== "connected" && status.status !== "disabled") {
-            yield* Effect.logWarning("server unavailable", { key, type: mcp.type, status: status.status })
+            // Include the error string: without it the log only says
+            // "status=failed" and the actual failure is unrecoverable from logs.
+            yield* Effect.logWarning("server unavailable", {
+              key,
+              type: mcp.type,
+              status: status.status,
+              ...("error" in status ? { error: status.error } : {}),
+            })
           }
           return { status } satisfies CreateResult
         }
@@ -409,7 +452,7 @@ const layer = Layer.effect(
         if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt
         const error = Cause.squash(cause)
         return Effect.succeed<CreateResult>({
-          status: { status: "failed", error: error instanceof Error ? error.message : String(error) },
+          status: { status: "failed", error: describeError(error) },
         })
       }),
     )
@@ -500,6 +543,7 @@ const layer = Layer.effect(
           clients: {},
           defs: {},
           instructions: {},
+          reconnects: {},
         }
 
         yield* Effect.forEach(
@@ -645,6 +689,36 @@ const layer = Layer.effect(
       return { status: s.status }
     })
 
+    /**
+     * Retry a server stuck in the `failed` state. A failed client is dropped
+     * and nothing in the SDK ever reconnects it, so without this a transient
+     * network error keeps the server dead until an engine restart or an
+     * external re-registration. One attempt per cooldown window, at most one
+     * in flight per server; `needs_auth`, `needs_client_registration`, and
+     * `disabled` are never retried automatically.
+     */
+    const reconnectFailed = Effect.fnUntraced(function* (name: string) {
+      const s = yield* InstanceState.get(state)
+      const mcp = yield* getMcpConfig(name)
+      // No awaits between the checks below and the inflight write: the
+      // check-and-set must stay atomic across concurrently forked attempts.
+      if (!mcp || mcp.enabled === false) return
+      if (s.status[name]?.status !== "failed") return
+      const entry = s.reconnects[name]
+      const now = Date.now()
+      if (entry && (entry.inflight || now - entry.lastAttemptAt < reconnectCooldownMs())) return
+      s.reconnects[name] = { lastAttemptAt: now, inflight: true }
+      yield* Effect.logInfo("retrying failed MCP server", { server: name })
+      yield* createAndStore(name, mcp).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            s.reconnects[name] = { lastAttemptAt: Date.now(), inflight: false }
+          }),
+        ),
+        Effect.ignore,
+      )
+    })
+
     const connect = Effect.fn("MCP.connect")(function* (name: string) {
       const mcp = yield* requireMcpConfig(name)
       yield* createAndStore(name, { ...mcp, enabled: true })
@@ -666,6 +740,15 @@ const layer = Layer.effect(
     const tools = Effect.fn("MCP.tools")(function* () {
       const result: Record<string, McpTool> = {}
       const s = yield* InstanceState.get(state)
+
+      // A failed server never heals on its own (the client is dropped and the
+      // SDK has no reconnect); kick a bounded background retry exactly when
+      // something asks for tools, without blocking this call on the connect.
+      const failed = Object.keys(s.status).filter((name) => s.status[name]?.status === "failed")
+      if (failed.length > 0) {
+        const bridge = yield* EffectBridge.make()
+        for (const name of failed) bridge.fork(reconnectFailed(name))
+      }
 
       const cfg = yield* cfgSvc.get()
       const config = cfg.mcp ?? {}
